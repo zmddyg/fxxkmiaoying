@@ -3,7 +3,9 @@ name: Classroom attendance
 on:
   workflow_dispatch:
   schedule:
-    # UTC schedule targeting Beijing 07:50, 10:00, 13:50, 15:45, 18:20 windows (2 triggers each)
+    # UTC schedule targeting Beijing windows:
+    # Class: 07:50, 10:00, 13:50, 15:45, 18:20
+    # Evening self-study (Sun-Thu): 18:30 (check-in #1) & 20:25 (check-out #2)
     - cron: '45 23 * * *'
     - cron: '58 23 * * *'
     - cron: '55 1 * * *'
@@ -14,6 +16,9 @@ on:
     - cron: '53 7 * * *'
     - cron: '15 10 * * *'
     - cron: '28 10 * * *'
+    - cron: '42 10 * * *'
+    - cron: '20 12 * * *'
+    - cron: '33 12 * * *'
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
   attendance:
     if: ${{ github.event_name == 'workflow_dispatch' || vars.MIAOYING_ENABLE_SUBMIT == '1' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:

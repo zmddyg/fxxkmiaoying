@@ -8,7 +8,7 @@ const GRAPHQL = 'https://www.aiphoto8.cn/api/graphql';
 const SIGNER = 'https://miaoying.hui51.cn/api/file/getOssSign';
 const STORAGE = 'https://hui51.oss-cn-beijing.aliyuncs.com/';
 const SIGNING_FIELDS = ['policy', 'signature', 'OSSAccessKeyId'];
-const RECORDS = 'baomingsWithCount(tongjiId: $activity, userId: $user, submitDayStr: $day, submitDayIndex: $slot, limit: "2") { total baomings { _id tongjiId createdBy isRemove isPassSecurity submitDayStr submitDayIndex createdAt formVal { id value } locationInfo { longtitude lattitude } } }';
+const RECORDS = 'baomingsWithCount(tongjiId: $activity, userId: $user, submitDayStr: $day, submitDayIndex: $slot, limit: "5") { total baomings { _id tongjiId createdBy isRemove isPassSecurity submitDayStr submitDayIndex createdAt formVal { id value } locationInfo { longtitude lattitude } } }';
 const VARIABLES = '($activity: String, $user: String, $day: String, $slot: Int)';
 const REGISTER = 'mutation createMediaFileByInput($input: createMediaFileInput!) { createMediaFileByInput(input: $input) { _id } }';
 const SUBMIT = 'mutation createBaomingByInput($input: createBaomingInput!) { createBaomingByInput(input: $input) { _id isPassSecurity } }';
@@ -116,7 +116,7 @@ function validateRecords(snapshot, plan, slot) {
     const ledger = snapshot.baomingsWithCount;
     const rows = ledger?.baomings;
     if (!Number.isInteger(ledger?.total) || ledger.total < 0 || !Array.isArray(rows)
-        || rows.length !== Math.min(2, ledger.total) || rows.some((r) => !r || typeof r._id !== 'string' || !r._id
+        || rows.length !== Math.min(5, ledger.total) || rows.some((r) => !r || typeof r._id !== 'string' || !r._id
             || r.tongjiId !== plan.payload.tongjiId || r.createdBy !== plan.payload.userId
             || r.submitDayStr !== slot.day || r.submitDayIndex !== slot.slot)) {
         throw new JobError('records_invalid_response');

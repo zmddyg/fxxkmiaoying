@@ -15,33 +15,81 @@ function statusOf(error) {
     return error instanceof JobError ? error.status : 'internal_error';
 }
 
+function resolveActivities(plan) {
+    if (plan.activities && typeof plan.activities === 'object' && !Array.isArray(plan.activities)) {
+        return plan.activities;
+    }
+    return {
+        default: {
+            activitySelection: plan.activitySelection,
+            activityRules: plan.activityRules,
+            payload: plan.payload,
+            photoIndex: plan.photoIndex,
+            photoInfoIndex: plan.photoInfoIndex,
+        },
+    };
+}
+
 function buildSchedule(plan) {
+    const activities = resolveActivities(plan);
+    const defaultKey = Object.keys(activities)[0];
     const times = new Map();
     const occurrences = new Map();
+
     for (const slot of plan.occurrences) {
         if (!matchPhoto.test(slot.photo) || slot.opens % MINUTE !== 0 || slot.closes <= slot.opens) {
             throw new Error('invalid occurrence in plan');
         }
-        const formVal = plan.payload.formVal.map((field, index) => (
-            index === plan.photoIndex ? { ...field, value: slot.photo } : field
+        const activityKey = slot.activity || defaultKey;
+        const activity = activities[activityKey];
+        if (!activity) throw new Error(`unknown activity "${activityKey}" in plan`);
+
+        const formVal = activity.payload.formVal.map((field, index) => (
+            index === activity.photoIndex ? { ...field, value: slot.photo } : field
         ));
-        const infoVal = plan.payload.infoVal.map((value, index) => (
-            index === plan.photoInfoIndex ? slot.photo : value
+        const infoVal = activity.payload.infoVal.map((value, index) => (
+            index === activity.photoInfoIndex ? slot.photo : value
         ));
-        const input = { ...plan.payload, formVal, infoVal, submitDayStr: slot.day, submitDayIndex: slot.slot };
+        const input = { ...activity.payload, formVal, infoVal, submitDayStr: slot.day, submitDayIndex: slot.slot };
         if (slot.location) input.locationInfo = slot.location;
-        const prepared = { ...slot, input };
-        occurrences.set(slot.day + '/' + slot.slot, prepared);
-        for (const offset of plan.offsetMinutes) {
+        const targetCount = Number.isInteger(slot.targetCount) && slot.targetCount >= 1 ? slot.targetCount : 1;
+        const photoField = activity.payload.formVal[activity.photoIndex]?.id;
+        const id = slot.activity
+            ? `${activityKey}:${slot.day}/${slot.slot}#${targetCount}`
+            : `${slot.day}/${slot.slot}`;
+
+        const prepared = {
+            ...slot,
+            id,
+            activity: activityKey,
+            activityConfig: activity,
+            photoField,
+            targetCount,
+            input,
+        };
+        occurrences.set(id, prepared);
+        if (!occurrences.has(`${slot.day}/${slot.slot}`)) {
+            occurrences.set(`${slot.day}/${slot.slot}`, prepared);
+        }
+
+        const offsets = Array.isArray(slot.offsetMinutes) ? slot.offsetMinutes : plan.offsetMinutes;
+        for (const offset of offsets) {
             const minute = slot.opens / MINUTE + offset;
-            if (times.has(minute)) throw new Error('overlapping scheduled triggers');
-            times.set(minute, { slot: prepared, offset });
+            let bucket = times.get(minute);
+            if (!bucket) {
+                bucket = [];
+                times.set(minute, bucket);
+            }
+            if (bucket.some((entry) => entry.slot.key === prepared.key)) {
+                throw new Error('overlapping scheduled triggers for same occurrence');
+            }
+            bucket.push({ slot: prepared, offset });
         }
     }
-    return { times, occurrences };
+    return { times, occurrences, activities };
 }
 
-function assertActivity(plan, config, slot) {
+function assertActivity(activityConfig, config, slot) {
     if (!config || typeof config !== 'object') throw new JobError('activity_unavailable');
     if (config.isRemove !== false || (config.isClosed !== false && config.isClosed !== null && config.isClosed !== undefined)) {
         throw new JobError('activity_closed');
@@ -57,9 +105,9 @@ function assertActivity(plan, config, slot) {
     if (Array.isArray(config.infoForms)) {
         const active = config.infoForms.filter((field) => field && field.isRemove !== true);
         const byId = new Map(active.map((field) => [field.id, field]));
-        const formVal = Array.isArray(plan?.payload?.formVal) ? plan.payload.formVal : [];
+        const formVal = Array.isArray(activityConfig?.payload?.formVal) ? activityConfig.payload.formVal : [];
         const provided = new Map(formVal.map((field) => [field.id, field]));
-        const photoFieldId = formVal[plan.photoIndex]?.id;
+        const photoFieldId = formVal[activityConfig.photoIndex]?.id;
         if (photoFieldId) {
             const livePhoto = byId.get(photoFieldId);
             if (!livePhoto || String(livePhoto.type) !== '4') throw new JobError('activity_rules_changed');
@@ -75,11 +123,13 @@ function assertActivity(plan, config, slot) {
     }
 }
 
-function recordStatus(rows) {
+function recordStatus(rows, targetCount = 1) {
     if (rows.length === 0) return 'no_record';
-    if (rows.length > 1) return 'multiple_records';
-    if (rows[0].isRemove === true) return 'previous_record_removed';
-    return rows[0].isPassSecurity === true ? 'submitted' : 'record_persisted_review_unconfirmed';
+    const active = rows.filter((r) => r.isRemove !== true);
+    if (active.length === 0) return 'previous_record_removed';
+    if (active.length > targetCount) return 'multiple_records';
+    if (active.length < targetCount) return 'no_record';
+    return active.every((r) => r.isPassSecurity === true) ? 'submitted' : 'record_persisted_review_unconfirmed';
 }
 
 function hasMatchingEvidence(slot, photoField, row) {
@@ -94,13 +144,43 @@ function hasMatchingEvidence(slot, photoField, row) {
         && Math.abs(lattitude - slot.location.lattitude) < 0.00000005;
 }
 
-function firstActiveOffset(plan) {
-    const active = (plan.offsetMinutes || []).filter((value) => Number.isFinite(value) && value >= 0);
+function evaluateSlotRows(slot, photoField, rows) {
+    const targetCount = slot.targetCount || 1;
+    if (!rows.length) return { done: false, status: 'no_record' };
+    const active = rows.filter((row) => row.isRemove !== true);
+    const matched = active.find((row) => hasMatchingEvidence(slot, photoField, row));
+    if (matched) {
+        return {
+            done: true,
+            status: matched.isPassSecurity === true ? 'submitted' : 'record_persisted_review_unconfirmed',
+        };
+    }
+    if (active.length === 0 && targetCount === 1) {
+        return { done: true, status: 'previous_record_removed' };
+    }
+    if (active.length > targetCount) {
+        return { done: true, status: 'multiple_records' };
+    }
+    if (active.length >= targetCount) {
+        return {
+            done: true,
+            status: active.every((row) => row.isPassSecurity === true)
+                ? 'existing_submitted'
+                : 'existing_record_persisted_review_unconfirmed',
+        };
+    }
+    return { done: false, status: 'no_record' };
+}
+
+function firstActiveOffset(plan, slot) {
+    const offsets = Array.isArray(slot?.offsetMinutes) ? slot.offsetMinutes : (plan.offsetMinutes || []);
+    const active = offsets.filter((value) => Number.isFinite(value) && value >= 0);
     return active.length ? Math.min(...active) : 0;
 }
 
 async function verifyReceipt(slot, photoField, { api, budget, wait }, { submitted, submitFailed }) {
     const delays = submitFailed ? [700, 1500] : [0, 700, 1500];
+    const targetCount = slot.targetCount || 1;
     let lastStatus = submitted ? 'submission_acknowledged_waiting_for_receipt' : 'submission_outcome_unknown';
     for (let i = 0; i < delays.length; i++) {
         const delay = delays[i];
@@ -121,52 +201,50 @@ async function verifyReceipt(slot, photoField, { api, budget, wait }, { submitte
             if (error instanceof JobError && error.status === 'reauthorization_required') throw error;
             continue;
         }
-        const status = recordStatus(rows);
-        if (status === 'no_record') continue;
-        if (status === 'multiple_records' || status === 'previous_record_removed') return status;
-        if (!hasMatchingEvidence(slot, photoField, rows[0])) return 'receipt_does_not_match';
-        if (status === 'submitted') return 'submitted';
-        lastStatus = status;
+        const active = rows.filter((row) => row.isRemove !== true);
+        if (!active.length) {
+            if (rows.length && targetCount === 1) return 'previous_record_removed';
+            continue;
+        }
+        const matched = active.find((row) => hasMatchingEvidence(slot, photoField, row));
+        if (matched) {
+            if (matched.isPassSecurity === true) return 'submitted';
+            lastStatus = 'record_persisted_review_unconfirmed';
+            continue;
+        }
+        if (active.length > targetCount) return 'multiple_records';
+        if (targetCount === 1) return 'receipt_does_not_match';
     }
     return lastStatus;
 }
 
 async function executeAttendance(slot, offset, job) {
     const { plan, api, budget, now = Date.now, wait = sleep, timings = {} } = job;
-    const photoField = plan.payload.formVal[plan.photoIndex]?.id;
+    const activityConfig = slot.activityConfig || plan;
+    const photoField = slot.photoField || activityConfig.payload.formVal[activityConfig.photoIndex]?.id;
 
     if (now() < slot.opens) return 'before_class_window';
     if (now() >= slot.closes) {
         const rows = await api.records(slot, budget);
-        if (!rows.length) return 'window_closed_no_submission';
-        const status = recordStatus(rows);
-        if (status === 'submitted' && hasMatchingEvidence(slot, photoField, rows[0])) return 'submitted';
-        return status === 'submitted' ? 'existing_submitted' : status;
+        const check = evaluateSlotRows(slot, photoField, rows);
+        return check.done ? check.status : 'window_closed_no_submission';
     }
 
-    // Retry offsets run a single lightweight receipt check first; if already checked in, exit in ~150ms.
-    if (offset > firstActiveOffset(plan)) {
+    // Retry offsets run a single lightweight receipt check first; if already satisfied, exit in ~150ms.
+    if (offset > firstActiveOffset(plan, slot)) {
         const rows = await api.records(slot, budget);
-        if (rows.length) {
-            const status = recordStatus(rows);
-            if (status === 'submitted') {
-                return hasMatchingEvidence(slot, photoField, rows[0]) ? 'submitted' : 'existing_submitted';
-            }
-            return status;
-        }
+        const check = evaluateSlotRows(slot, photoField, rows);
+        if (check.done) return check.status;
     }
 
     const preflightStarted = performance.now();
     const [snapshot, signing] = await Promise.all([api.snapshot(slot, budget), api.sign(budget)]);
     timings.preflight_ms = Math.round(performance.now() - preflightStarted);
 
-    if (snapshot.rows.length) {
-        const status = recordStatus(snapshot.rows);
-        if (status === 'submitted' && hasMatchingEvidence(slot, photoField, snapshot.rows[0])) return 'submitted';
-        return 'existing_' + status;
-    }
+    const preCheck = evaluateSlotRows(slot, photoField, snapshot.rows);
+    if (preCheck.done) return preCheck.status;
 
-    assertActivity(plan, snapshot.activity, slot);
+    assertActivity(activityConfig, snapshot.activity, slot);
     if (now() < slot.opens || now() >= slot.closes) return 'outside_class_window';
 
     const mediaStarted = performance.now();
@@ -213,9 +291,11 @@ module.exports = {
     MINUTE,
     assertActivity,
     buildSchedule,
+    evaluateSlotRows,
     firstActiveOffset,
     hasMatchingEvidence,
     recordStatus,
+    resolveActivities,
     runAttendance,
     statusOf,
 };
