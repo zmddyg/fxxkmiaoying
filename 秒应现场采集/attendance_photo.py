@@ -8,7 +8,6 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from attendance_form import AttendanceError, collects_location, gallery_photo, prepare_location
-from attendance_places import SIMULATED_PLACE_PREFIX
 from class_reminders import SHANGHAI
 
 
@@ -77,7 +76,7 @@ def prepare_photo(config, planned, job, venues, photo_field, fields, identity, p
     point = prepare_location(config, planned, job, venues, for_photo=camera_only)
     jpeg, size = gallery_photo(job, gallery_day)
     if camera_only:
-        place_name = point["name"].removeprefix(SIMULATED_PLACE_PREFIX)
+        place_name = point["name"]
         lines = []
         for item in items:
             if item == "name":

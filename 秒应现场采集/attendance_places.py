@@ -10,9 +10,6 @@ class AttendanceError(RuntimeError):
     pass
 
 
-SIMULATED_PLACE_PREFIX = "模拟定位 · "
-
-
 @dataclass(frozen=True)
 class MapPlace:
     name: str
@@ -24,8 +21,12 @@ class MapPlace:
     def summary(self):
         latitude, longitude = self.point.latitude, self.point.longitude
         return {
-            "name": self.name, "matched_by": self.matched_by, "precision": self.precision,
-            "latitude": latitude, "longitude": longitude, "datum": "WGS84",
+            "name": self.name,
+            "matched_by": self.matched_by,
+            "precision": self.precision,
+            "latitude": latitude,
+            "longitude": longitude,
+            "datum": "WGS84",
             "source_url": self.source_url,
             "map_url": (
                 f"https://www.openstreetmap.org/?mlat={latitude:.7f}&mlon={longitude:.7f}"

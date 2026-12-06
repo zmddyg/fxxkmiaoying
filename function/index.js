@@ -4,8 +4,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const plan = require('./plan.json');
 const { JobError, createApi, makeAgent } = require('./miaoying');
-const { createLedger } = require('./ledger');
-const { MINUTE, assertActivity, buildSchedule, recordStatus, runStage, statusOf } = require('./workflow');
+const { MINUTE, assertActivity, buildSchedule, recordStatus, runAttendance, statusOf } = require('./workflow');
+const { notifyResult } = require('./notify');
 
 const { times, occurrences } = buildSchedule(plan);
 const photo = readFileSync(join(__dirname, 'black.jpg'));
@@ -20,7 +20,9 @@ function taskAt(value) {
 }
 
 function makeBudget(start) {
-    const limit = start + 2700;
+    const configured = Number(process.env.MIAOYING_BUDGET_MS);
+    const totalMs = Number.isFinite(configured) && configured >= 1000 ? configured : 13500;
+    const limit = start + totalMs;
     return {
         ms(maximum = Infinity) {
             const ms = Math.floor(Math.min(maximum, limit - performance.now()));
@@ -50,21 +52,27 @@ function timedCalls(target, bucket) {
     }]));
 }
 
+function pickProbeSlot(event, now = Date.now()) {
+    if (event.day && event.slot !== undefined) {
+        return occurrences.get(event.day + '/' + event.slot) || null;
+    }
+    const ordered = [...occurrences.values()].sort((a, b) => a.opens - b.opens);
+    return ordered.find((item) => item.closes > now) || ordered.at(-1) || null;
+}
+
 async function probe(event, budget, started) {
-    const slot = occurrences.get(event.day + '/' + event.slot);
+    const slot = pickProbeSlot(event);
     if (!slot) return { status: 'probe_slot_not_found' };
     const api = apiForSession();
-    const read = api.snapshot(slot, budget).then(({ activity, rows }) => {
-        assertActivity(plan, activity);
-        return { receipt: recordStatus(rows), snapshot_ms: Math.round(performance.now() - started) };
-    });
-    const db = event.database === false ? Promise.resolve('skipped')
-        : createLedger().get(slot, budget).then(() => 'reachable');
-    const [readResult, databaseResult] = await Promise.allSettled([read, db]);
-    if (readResult.status === 'rejected') return { status: statusOf(readResult.reason) };
-    const database = databaseResult.status === 'fulfilled' ? databaseResult.value : statusOf(databaseResult.reason);
-    return { status: databaseResult.status === 'fulfilled' ? 'probe_ok' : 'probe_database_failed',
-        database, ...readResult.value, total_ms: Math.round(performance.now() - started) };
+    const { activity, rows } = await api.snapshot(slot, budget);
+    assertActivity(plan, activity, slot);
+    return {
+        status: 'probe_ok',
+        day: slot.day,
+        slot: slot.slot,
+        receipt: recordStatus(rows),
+        total_ms: Math.round(performance.now() - started),
+    };
 }
 
 exports.main = async (event = {}) => {
@@ -77,16 +85,18 @@ exports.main = async (event = {}) => {
             return task ? describe(task, 'matched_schedule') : { status: 'no_scheduled_class' };
         }
         if (event.Type !== 'Timer') return { status: 'expected_timer_event' };
-        if (plan.requireCloudTimer === true && process.env.TENCENTCLOUD_RUNENV === 'SCF'
-            && process.env.TRIGGER_SRC !== 'timer') {
-            return { status: 'expected_platform_timer' };
-        }
         const task = taskAt(event.Time);
-        if (!task) return { status: 'no_scheduled_class',
-            ...(event.TriggerName === 'class_clock_check' && typeof event.Time === 'string'
-                ? { scheduled_at: event.Time, trigger: event.TriggerName } : {}) };
+        if (!task) {
+            return {
+                status: 'no_scheduled_class',
+                ...(event.TriggerName === 'class_clock_check' && typeof event.Time === 'string'
+                    ? { scheduled_at: event.Time, trigger: event.TriggerName } : {}),
+            };
+        }
         const now = Date.now();
-        if (now < task.at - 3000 || now > task.at + 240000) return describe(task, 'timer_outside_expected_time');
+        if (now < task.at - 10000 || now > task.at + 300000) {
+            return describe(task, 'timer_outside_expected_time');
+        }
         if (process.env.MIAOYING_ENABLE_SUBMIT !== '1') {
             const result = describe(task, 'timer_observed');
             console.log(JSON.stringify(result));
@@ -94,25 +104,24 @@ exports.main = async (event = {}) => {
         }
 
         const timings = {};
-        const job = { plan, api: apiForSession(), ledger: createLedger(), budget, now: Date.now,
-            timings, photoBytes: photo.length };
+        const job = { plan, api: apiForSession(), budget, now: Date.now, timings, photoBytes: photo.length };
         if (plan.traceStages === true) {
-            console.log(JSON.stringify(describe(task, 'timer_started')));
             job.api = timedCalls(job.api, timings.miaoying_ms = {});
-            job.ledger = timedCalls(job.ledger, timings.database_ms = {});
         }
         let status;
         try {
-            status = await runStage(task.slot, task.offset, job);
+            status = await runAttendance(task.slot, task.offset, job);
         } catch (error) {
             status = statusOf(error);
         }
         const result = { ...describe(task, status), ...timings, total_ms: Math.round(performance.now() - started) };
         console.log(JSON.stringify(result));
+        await notifyResult(result);
         return result;
     } catch (error) {
         const result = { status: statusOf(error), total_ms: Math.round(performance.now() - started) };
         console.log(JSON.stringify(result));
+        await notifyResult(result);
         return result;
     }
 };

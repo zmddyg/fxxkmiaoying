@@ -322,7 +322,8 @@ def main():
             return 0
         settings = load_settings(args.config)
         if args.action == "plan":
-            for slot in planned_slots(settings.timetable, args.first, args.through or args.first):
+            class_title = settings.activities["class"].title
+            for slot in planned_slots(settings.timetable, args.first, args.through or args.first, title=class_title):
                 job = settings.activities[slot["kind"]]
                 try:
                     map_result = {"selected_place": select_place(slot, job, settings.venues).summary()}
@@ -331,7 +332,7 @@ def main():
                 show({**slot, "activity_bound": bool(job.activity), **map_result})
             return 0
         if args.action == "slot-photo":
-            planned = resolve_slot(settings.timetable, args.kind, args.at)
+            planned = resolve_slot(settings.timetable, args.kind, args.at, title=settings.activities[args.kind].title)
             job = settings.activities[args.kind]
             if args.map_place:
                 if args.kind != "self_study":
@@ -351,7 +352,7 @@ def main():
             show({"status": "service_started", "started_at": started.isoformat(),
                   "through": args.through.isoformat()})
             failed = False
-            for slot in planned_slots(settings.timetable, started.date(), args.through):
+            for slot in planned_slots(settings.timetable, started.date(), args.through, title=settings.activities["class"].title):
                 if not settings.activities[slot["kind"]].activity:
                     continue
                 anchor = parse_timestamp(slot["remind_at"])
@@ -370,7 +371,7 @@ def main():
                     return 1
                 failed |= result["status"] not in PERSISTED_STATES
             return int(failed)
-        planned = resolve_slot(settings.timetable, args.kind, args.at)
+        planned = resolve_slot(settings.timetable, args.kind, args.at, title=settings.activities[args.kind].title)
         result = run_slot(settings, planned, args.action)
         show({**planned, **result})
         success = PERSISTED_STATES | {"activity_matched", "inputs_prepared"}

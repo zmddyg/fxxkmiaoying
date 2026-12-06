@@ -1,4 +1,4 @@
-"""Portable, explicitly unencrypted session persistence for Miaoying."""
+"""Miaoying WeChat QR session manager."""
 
 import argparse
 import json
@@ -208,7 +208,7 @@ def authorize_qr():
     root = tk.Tk()
     root.title('秒应 · 保存本机授权')
     root.attributes('-topmost', True)
-    label = tk.Label(root, text='准备好后，点击生成二维码，再用本人手机微信扫描。', padx=22, pady=12)
+    label = tk.Label(root, text='点击生成二维码后，用微信扫码登录秒应。', padx=22, pady=12)
     label.pack()
     canvas = tk.Canvas(root, width=330, height=330, background='white', highlightthickness=0)
     canvas.pack(padx=10)
@@ -251,7 +251,7 @@ def authorize_qr():
                             left, top = offset + x * scale, offset + y * scale
                             canvas.create_rectangle(left, top, left + scale, top + scale,
                                                     fill='black', outline='')
-                label.config(text='请用本人手机微信扫描，并确认登录')
+                label.config(text='请用微信扫码并确认登录')
             elif event == 'approved':
                 result = value
                 root.quit()
@@ -308,7 +308,7 @@ def ensure_session(directory=STATE_DIR, interactive=False, force=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='检查或重新授权秒应会话。仅查询当前身份。')
+    parser = argparse.ArgumentParser(description='检查或刷新秒应登录会话。')
     parser.add_argument('action', choices=('check', 'recover', 'reauthorize'), nargs='?', default='check')
     parser.add_argument('--json', action='store_true', help='输出固定状态，供其他程序判断')
     args = parser.parse_args()
@@ -323,16 +323,16 @@ def main():
     except (OSError, ValueError, ImportError):
         state = 'local_store_error'
     texts = {
-        'saved': '已验证账号并明文保存授权。',
-        'reused': '已复用本机授权，无需扫码。',
-        'recovered': '已用同一账号重新授权，并更新明文会话。',
-        'reauthorization_required': '需要扫码授权。请运行「恢复授权」。',
-        'authorization_incomplete': '未完成扫码授权。可以重新运行。',
+        'saved': '登录成功，会话已保存。',
+        'reused': '当前会话有效，无需重新扫码。',
+        'recovered': '会话已刷新。',
+        'reauthorization_required': '会话已失效，请运行 recover 重新扫码。',
+        'authorization_incomplete': '未完成扫码登录。',
         'authorization_rejected': '扫码后的会话未通过校验。',
-        'account_mismatch': '本次账号与已保存的账号不一致，操作已停止。',
-        'session_busy': '已有会话检查或授权窗口正在运行，请稍后重试。',
-        'service_unavailable': '暂时无法确认会话，请稍后重试。',
-        'local_store_error': '无法访问本地会话或授权组件。',
+        'account_mismatch': '扫码账号与原有会话不一致，已取消。',
+        'session_busy': '已有会话检查或扫码窗口正在运行。',
+        'service_unavailable': '秒应接口暂不可用，请稍后重试。',
+        'local_store_error': '无法读写本地会话文件。',
     }
     print(json.dumps({'status': state}) if args.json else texts[state])
     if state in ('saved', 'reused', 'recovered'):

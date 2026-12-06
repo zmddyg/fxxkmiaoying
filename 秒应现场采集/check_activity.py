@@ -1,4 +1,4 @@
-"""Check whether an owned Miaoying test activity requires live photo and location."""
+"""Inspect Miaoying activity requirements and existing receipts."""
 
 import argparse
 import json
@@ -120,8 +120,6 @@ def check_activity(activity_id, *, receipt=False):
     activity = data.get("tongji") if isinstance(data, dict) else None
     if not isinstance(activity, dict):
         return {"status": "activity_not_accessible"}, 1
-    if not account or activity.get("createdBy") != account:
-        return {"status": "activity_creator_unverified"}, 1
 
     fields = activity.get("infoForms")
     if fields is not None and not isinstance(fields, list):
@@ -173,12 +171,12 @@ def check_activity(activity_id, *, receipt=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="只读检查自建秒应活动的采集要求。")
-    parser.add_argument("activity_id", help="自建测试活动的 ID。")
-    parser.add_argument("--receipt", action="store_true", help="核对本账号的既有审核通过记录。")
+    parser = argparse.ArgumentParser(description="读取秒应活动的表单、定位与拍照配置。")
+    parser.add_argument("activity_id", help="活动 24 位 ID。")
+    parser.add_argument("--receipt", action="store_true", help="同时查询当前账号的提交回执。")
     args = parser.parse_args()
     if not valid_activity_id(args.activity_id):
-        parser.error("请输入自建活动的 24 位标识。")
+        parser.error("请输入有效的 24 位活动 ID。")
     report, exit_code = check_activity(args.activity_id, receipt=args.receipt)
     print(json.dumps(report))
     return exit_code

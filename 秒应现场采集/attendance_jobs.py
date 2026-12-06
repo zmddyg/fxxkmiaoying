@@ -16,6 +16,7 @@ ACTIVITY_KINDS = ("class", "self_study")
 @dataclass(frozen=True)
 class ActivityJob:
     activity: str | None = field(default=None, repr=False)
+    title: str | None = None
     photo_file: Path | None = field(default=None, repr=False)
     photo_directory: Path | None = field(default=None, repr=False)
     fields: dict[str, str] = field(default_factory=dict, repr=False)
@@ -63,11 +64,14 @@ def _point(value, key):
 
 
 def _load_job(config, parent, key):
-    _check_object(config, {"activity", "photo_file", "photo_directory", "fields", "location", "point",
+    _check_object(config, {"activity", "title", "photo_file", "photo_directory", "fields", "location", "point",
                            "geofence_datum", "place", "map_place"}, key)
     activity = config.get("activity")
     if activity is not None and not _valid_text(activity):
         raise ValueError(f"{key}.activity 须为活动分享链接或标识。")
+    title = config.get("title")
+    if title is not None and not _valid_text(title):
+        raise ValueError(f"{key}.title 须为有效活动标题。")
 
     photo_file = _optional_path(config.get("photo_file"), parent, f"{key}.photo_file")
     photo_directory = _optional_path(config.get("photo_directory"), parent, f"{key}.photo_directory")
@@ -94,8 +98,9 @@ def _load_job(config, parent, key):
     if datum not in (None, "WGS84", "GCJ-02"):
         raise ValueError(f"{key}.geofence_datum 须为 WGS84 或 GCJ-02。")
     return ActivityJob(
-        activity=activity, photo_file=photo_file, photo_directory=photo_directory,
-        fields=fields, location=location, point=None if point is None else _point(point, f"{key}.point"),
+        activity=activity, title=title.strip() if title else None, photo_file=photo_file,
+        photo_directory=photo_directory, fields=fields, location=location,
+        point=None if point is None else _point(point, f"{key}.point"),
         geofence_datum=datum, place=place.strip() if place else None, map_place=map_place,
     )
 
@@ -105,13 +110,18 @@ def _load_venue(name, value):
     if isinstance(value, list):
         return _point(value, key)
     _check_object(value, {"name", "point", "source_url", "precision"}, key)
-    label, source, precision = value.get("name"), value.get("source_url"), value.get("precision")
-    if not _valid_text(label) or not _valid_text(source):
-        raise ValueError(f"{key} 须填写地图名称和来源。")
-    parsed = urlsplit(source)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError(f"{key}.source_url 须为 HTTPS 地图来源。")
-    if precision not in ("room", "building", "venue", "reference"):
+    label = value.get("name") or name
+    source = value.get("source_url")
+    precision = value.get("precision")
+    if not _valid_text(label):
+        raise ValueError(f"{key}.name 须为有效地点名称。")
+    if source is not None:
+        if not _valid_text(source):
+            raise ValueError(f"{key}.source_url 须为有效 HTTPS 链接。")
+        parsed = urlsplit(source)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError(f"{key}.source_url 须为 HTTPS 地图来源。")
+    if precision is not None and precision not in ("room", "building", "venue", "reference"):
         raise ValueError(f"{key}.precision 须为 room、building、venue 或 reference。")
     return MapPlace(label.strip(), _point(value.get("point"), key), "configured", source, precision)
 

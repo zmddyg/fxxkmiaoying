@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from math import asin, cos, isfinite, radians, sin, sqrt
 import re
 
-from attendance_places import AttendanceError, SIMULATED_PLACE_PREFIX, select_place
+from attendance_places import AttendanceError, select_place
 from attendance_rules import summarize_activity
 from class_reminders import SHANGHAI, parse_timestamp
 from coordinate_transform import wgs84_to_gcj02
@@ -52,8 +52,9 @@ def _repeat_day(config, day):
 def occurrence(config, planned):
     """Return the date/index and live window that the organizer configured."""
     anchor = parse_timestamp(planned["remind_at"])
+    expected_title = planned.get("title")
     if planned["kind"] == "class" and (
-        config.get("title") != planned["title"] or config.get("isRepeat") is not True
+        (expected_title and config.get("title") != expected_title) or config.get("isRepeat") is not True
     ):
         raise AttendanceError("class_activity_mismatch")
     if config.get("isRepeat") is False:
@@ -231,4 +232,4 @@ def prepare_location(config, planned, job, venues, *, for_photo=False):
             within |= _distance(compare_lat, compare_lon, lat, lon) <= radius
         if not within:
             raise AttendanceError("scheduled_venue_outside_activity_geofence")
-    return {"longtitude": longitude, "lattitude": latitude, "name": SIMULATED_PLACE_PREFIX + place.name}
+    return {"longtitude": longitude, "lattitude": latitude, "name": place.name}

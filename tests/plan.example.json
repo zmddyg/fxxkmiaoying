@@ -1,8 +1,13 @@
 {
+  "version": 2,
   "activityRules": {
-    "needLocation": false
+    "needLocation": false,
+    "needSubmitLocation": false,
+    "locations": []
   },
   "payload": {
+    "tongjiId": "000000000000000000000000",
+    "userId": "example-user",
     "formVal": [
       {
         "id": "photo",
@@ -16,19 +21,9 @@
   "photoIndex": 0,
   "photoInfoIndex": 0,
   "offsetMinutes": [
-    -6,
-    -5,
-    -4,
-    -3,
-    -2,
-    -1,
-    0,
     1,
-    2,
-    3,
     5,
-    10,
-    22
+    9
   ],
   "occurrences": [
     {

@@ -3,8 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setImmediate: nextTurn } = require('node:timers/promises');
-const { JobError } = require('./function/miaoying');
-const { MINUTE, buildSchedule, runStage } = require('./function/workflow');
+const { JobError, retryTransient } = require('./function/miaoying');
+const { MINUTE, assertActivity, buildSchedule, runAttendance } = require('./function/workflow');
+const { buildPayload, notifyResult } = require('./function/notify');
 const plan = require('./tests/plan.example.json');
 
 const { times, occurrences } = buildSchedule(plan);
@@ -12,45 +13,66 @@ const slot = occurrences.get('2026-11-16/1');
 const photoField = plan.payload.formVal[plan.photoIndex].id;
 
 function simulation() {
-    const time = { now: slot.opens };
-    const state = { document: null, records: [], writes: [] };
-    const ledger = {
-        async get() { return structuredClone(state.document); },
-        async add(item, content) {
-            assert.equal(state.document, null);
-            state.document = { _id: item.key, photo: item.photo, ...structuredClone(content) };
-        },
-        async move(item, expected, patch) {
-            await nextTurn();
-            if (!state.document || state.document._id !== item.key
-                || Object.entries(expected).some(([k, v]) => state.document[k] !== v)) return false;
-            Object.assign(state.document, structuredClone(patch));
-            return true;
-        },
+    const time = { now: slot.opens + MINUTE };
+    const state = { records: [], writes: [], calls: [] };
+    const config = {
+        ...plan.activityRules,
+        isClosed: null,
+        isRemove: false,
+        publishResult: false,
+        infoForms: [{ id: photoField, type: '4', required: true, isRemove: false }],
     };
-    const config = { ...plan.activityRules, isClosed: null, isRemove: false, publishResult: false };
     const api = {
-        async snapshot() { return { activity: config, rows: state.records }; },
+        async snapshot() {
+            state.calls.push('snapshot');
+            return { activity: structuredClone(config), rows: structuredClone(state.records) };
+        },
         async sign() {
+            state.calls.push('sign');
             return { expires: slot.closes, maxSize: 30, policy: 'policy', signature: 'signature', OSSAccessKeyId: 'key' };
         },
-        async upload(item) { state.writes.push(['upload', item.photo]); },
-        async register(item) { state.writes.push(['register', item.photo]); },
-        async submit(item) {
-            state.writes.push(['submit', item.photo]);
-            state.records.push({ _id: 'receipt', formVal: item.input.formVal, isPassSecurity: false, createdAt: time.now });
-            return true;
+        async upload(item) {
+            state.calls.push('upload');
+            state.writes.push(['upload', item.photo]);
         },
-        async records() { return state.records; },
+        async register(item) {
+            state.calls.push('register');
+            state.writes.push(['register', item.photo]);
+        },
+        async submit(item) {
+            state.calls.push('submit');
+            await nextTurn();
+            state.writes.push(['submit', item.photo]);
+            state.records.push({
+                _id: 'receipt',
+                formVal: item.input.formVal,
+                isPassSecurity: true,
+                createdAt: time.now,
+            });
+            return { id: 'receipt', approved: true };
+        },
+        async records() {
+            state.calls.push('records');
+            return structuredClone(state.records);
+        },
     };
-    const job = { plan, api, ledger, timings: {}, budget: { ms: (maximum = 2700) => Math.min(maximum, 2700) },
-        now: () => time.now, photoBytes: 285 };
-    const ready = () => { state.document = { _id: slot.key, phase: 'ready', photo: slot.photo }; };
-    return { time, state, job, ready };
+    const job = {
+        plan,
+        api,
+        timings: {},
+        budget: { ms: (maximum = 13500) => Math.min(maximum, 13500) },
+        now: () => time.now,
+        wait: async () => {},
+        photoBytes: 285,
+        inFlight: new Map(),
+    };
+    return { time, state, config, job };
 }
 
-test('calendar compiles the actual date and slot into a unique photo and payload', () => {
-    assert.equal(times.get(slot.opens / MINUTE).slot.photo, slot.photo);
+test('calendar compiles the actual date, slot, unique photo, and 3 in-window triggers', () => {
+    assert.equal(times.get(slot.opens / MINUTE + 1).slot.photo, slot.photo);
+    assert.equal(times.get(slot.opens / MINUTE + 5).offset, 5);
+    assert.equal(times.get(slot.opens / MINUTE + 9).offset, 9);
     assert.equal(slot.input.submitDayStr, slot.day);
     assert.equal(slot.input.submitDayIndex, slot.slot);
     assert.equal(slot.input.formVal[plan.photoIndex].value, slot.photo);
@@ -58,97 +80,125 @@ test('calendar compiles the actual date and slot into a unique photo and payload
     assert.equal(new Set([...occurrences.values()].map((s) => s.photo)).size, occurrences.size);
 });
 
-test('prepares a distinct photo before opening and verifies acceptance in a separate invocation', async () => {
+test('single-shot invocation completes upload, register, submit, and receipt verification with zero DB', async () => {
+    const { state, job } = simulation();
+    assert.equal(await runAttendance(slot, 1, job), 'submitted');
+    assert.deepEqual(state.writes, [
+        ['upload', slot.photo],
+        ['register', slot.photo],
+        ['submit', slot.photo],
+    ]);
+    // Retry trigger fast-paths through records() only, performing zero extra uploads or submits.
+    state.calls.length = 0;
+    assert.equal(await runAttendance(slot, 5, job), 'submitted');
+    assert.deepEqual(state.calls, ['records']);
+    assert.equal(state.writes.length, 3);
+});
+
+test('retry trigger automatically recovers if primary trigger never ran or failed pre-submit', async () => {
     const { time, state, job } = simulation();
-    time.now = slot.opens - 6 * MINUTE;
-    assert.equal(await runStage(slot, -6, job), 'photo_signed');
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, -5, job), 'photo_uploaded');
-    assert.equal(state.document.signing, null);
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, -4, job), 'photo_ready');
-    assert.deepEqual(state.writes.map(([op]) => op), ['upload', 'register']);
-    time.now = slot.opens;
-    assert.equal(await runStage(slot, 0, job), 'submission_acknowledged_waiting_for_receipt');
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, 1, job), 'record_persisted_review_unconfirmed');
-    state.records[0].isPassSecurity = true;
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, 2, job), 'submitted');
-    assert.equal(state.document.phase, 'verified');
-    assert.equal(state.document.receiptId, 'receipt');
+    time.now = slot.opens + 5 * MINUTE;
+    assert.equal(await runAttendance(slot, 5, job), 'submitted');
     assert.deepEqual(state.writes.map(([op]) => op), ['upload', 'register', 'submit']);
 });
 
-test('duplicate timer calls race on the same persistent claim', async () => {
-    const { state, job, ready } = simulation();
-    ready();
-    const outcomes = await Promise.all(Array.from({ length: 20 }, () => runStage(slot, 0, job)));
-    assert.equal(outcomes.filter((status) => status === 'submission_acknowledged_waiting_for_receipt').length, 1);
-    assert.deepEqual(state.writes, [['submit', slot.photo]]);
-});
-
-test('an unprepared slot cancels the parallel read and performs no network write', async () => {
+test('in-process single-flight deduplicates concurrent duplicate timer deliveries', async () => {
     const { state, job } = simulation();
-    let cancelled = false;
-    job.api.snapshot = (_slot, _budget, signal) => new Promise((resolve, reject) => {
-        signal.addEventListener('abort', () => { cancelled = true; reject(new JobError('cancelled')); }, { once: true });
-    });
-    assert.equal(await runStage(slot, 0, job), 'photo_not_ready_or_already_claimed');
-    assert.equal(cancelled, true);
-    assert.deepEqual(state.writes, []);
+    const outcomes = await Promise.all(Array.from({ length: 20 }, () => runAttendance(slot, 1, job)));
+    assert.ok(outcomes.every((status) => status === 'submitted'));
+    assert.deepEqual(state.writes.filter(([op]) => op === 'submit'), [['submit', slot.photo]]);
 });
 
-test('an uncertain submission is reconciled by its exact photo, with no second write', async () => {
-    const { time, state, job, ready } = simulation();
-    ready();
+test('uncertain submit error reconciles via inline readback and never double-submits', async () => {
+    const { time, state, job } = simulation();
+    let polls = 0;
     job.api.submit = async (item) => {
         state.writes.push(['submit', item.photo]);
-        throw new JobError('transport_timeout');
+        // Server actually persisted the record right before transport failed.
+        state.records.push({ _id: 'receipt', formVal: item.input.formVal, isPassSecurity: false, createdAt: time.now });
+        throw new JobError('createBaomingByInput_unavailable', { retryable: true });
     };
-    assert.equal(await runStage(slot, 0, job), 'submission_outcome_unknown');
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, 1, job), 'submission_outcome_unknown');
-    state.records = [{ _id: 'receipt', isPassSecurity: true, formVal: [{ id: photoField, value: 'other.jpg' }] }];
-    assert.equal(await runStage(slot, 2, job), 'receipt_does_not_match');
-    state.records[0].formVal[0].value = slot.photo;
-    assert.equal(await runStage(slot, 3, job), 'submitted');
-    assert.deepEqual(state.writes, [['submit', slot.photo]]);
+    job.api.records = async () => {
+        polls++;
+        if (polls >= 2) state.records[0].isPassSecurity = true;
+        return structuredClone(state.records);
+    };
+    assert.equal(await runAttendance(slot, 1, job), 'submitted');
+    assert.deepEqual(state.writes.filter(([op]) => op === 'submit'), [['submit', slot.photo]]);
+    // Next trigger also sees existing record and does not re-submit.
+    time.now = slot.opens + 5 * MINUTE;
+    assert.equal(await runAttendance(slot, 5, job), 'submitted');
+    assert.deepEqual(state.writes.filter(([op]) => op === 'submit'), [['submit', slot.photo]]);
 });
 
-test('preflight failure rolls back a claim when no submit call happened', async () => {
-    const { time, state, job, ready } = simulation();
-    ready();
-    const healthySnapshot = job.api.snapshot;
-    job.api.snapshot = async () => { throw new JobError('AttendanceSnapshot_unavailable'); };
-    assert.equal(await runStage(slot, 0, job), 'AttendanceSnapshot_unavailable');
-    assert.equal(state.document.phase, 'ready');
-    assert.equal(state.writes.length, 0);
-    job.api.snapshot = healthySnapshot;
-    time.now += MINUTE;
-    assert.equal(await runStage(slot, 1, job), 'submission_acknowledged_waiting_for_receipt');
-    assert.equal(state.writes.length, 1);
-});
+test('semantic activity validation tolerates cosmetic edits but blocks breaking rule changes', async () => {
+    const { config, state, job } = simulation();
+    // Benign edits: title renamed, end date extended, allowBuka toggled, extra optional field added.
+    config.title = '光电2604课堂签到打卡（已延期）';
+    config.repeatEndDate = 1800000000000;
+    config.allowBuka = true;
+    config.infoForms.push({ id: 'note', type: '0', required: false, isRemove: false });
+    assert.doesNotThrow(() => assertActivity(plan, config, slot));
 
-test('effective rule changes and existing records prevent submission', async () => {
-    const { state, job, ready } = simulation();
-    ready();
-    const original = await job.api.snapshot();
-    job.api.snapshot = async () => ({ ...original, activity: { ...original.activity, needLocation: true } });
-    assert.equal(await runStage(slot, 0, job), 'activity_rules_changed');
-    job.api.snapshot = async () => ({ ...original, rows: [{ _id: 'manual', isPassSecurity: true }] });
-    assert.equal(await runStage(slot, 0, job), 'existing_submitted');
-    assert.equal(state.writes.length, 0);
-});
+    // Breaking edit 1: location suddenly required without configured slot.location.
+    assert.throws(() => assertActivity(plan, { ...config, needLocation: true }, slot), { status: 'activity_rules_changed' });
+    // Breaking edit 2: Wi-Fi check enabled.
+    assert.throws(() => assertActivity(plan, { ...config, needWifi: true }, slot), { status: 'activity_rules_changed' });
+    // Breaking edit 3: new required form field not present in plan payload.
+    assert.throws(() => assertActivity(plan, {
+        ...config,
+        infoForms: [...config.infoForms, { id: 'seat', type: '0', required: true, isRemove: false }],
+    }, slot), { status: 'activity_rules_changed' });
+    // Breaking edit 4: activity closed.
+    assert.throws(() => assertActivity(plan, { ...config, isClosed: true }, slot), { status: 'activity_closed' });
 
-test('the final invocation can expire unused media credentials and does not send a late submission', async () => {
-    const { time, state, job, ready } = simulation();
-    ready();
-    time.now = slot.closes;
-    assert.equal(await runStage(slot, 22, job), 'window_closed_no_submission');
-    state.document.phase = 'signed';
-    state.document.signing = { token: 'test' };
-    assert.equal(await runStage(slot, 22, job), 'window_closed_no_submission');
-    assert.equal(state.document.signing, null);
+    // Existing manual record prevents writes completely.
+    state.records.push({ _id: 'manual', isPassSecurity: true, formVal: [{ id: photoField, value: 'manual.jpg' }] });
+    assert.equal(await runAttendance(slot, 1, job), 'existing_submitted');
     assert.deepEqual(state.writes, []);
+});
+
+test('transient network helper retries retryable errors and fails fast on auth errors', async () => {
+    let calls = 0;
+    const budget = { ms: () => 5000 };
+    const result = await retryTransient(async () => {
+        calls++;
+        if (calls < 3) throw new JobError('signer_unavailable', { retryable: true });
+        return 'ok';
+    }, budget, { attempts: 3, baseDelayMs: 1, wait: async () => {} });
+    assert.equal(result, 'ok');
+    assert.equal(calls, 3);
+
+    let authCalls = 0;
+    await assert.rejects(() => retryTransient(async () => {
+        authCalls++;
+        throw new JobError('reauthorization_required');
+    }, budget, { attempts: 3, baseDelayMs: 1, wait: async () => {} }), { status: 'reauthorization_required' });
+    assert.equal(authCalls, 1);
+});
+
+test('window boundaries reject early calls and verify records after closing', async () => {
+    const { time, state, job } = simulation();
+    time.now = slot.opens - MINUTE;
+    assert.equal(await runAttendance(slot, 1, job), 'before_class_window');
+    time.now = slot.closes;
+    assert.equal(await runAttendance(slot, 9, job), 'window_closed_no_submission');
+    assert.deepEqual(state.writes, []);
+});
+
+test('optional webhook notifies on failure and respects notifyOnSuccess flag', async () => {
+    const sent = [];
+    const sender = async (url, payload) => {
+        sent.push({ url, payload });
+        return true;
+    };
+    const feishu = 'https://open.feishu.cn/open-apis/bot/v2/hook/test';
+    assert.equal(await notifyResult({ status: 'submitted', day: '2026-12-06', slot: 4 }, { webhook: feishu, notifyOnSuccess: false, sender }), false);
+    assert.equal(await notifyResult({ status: 'reauthorization_required', day: '2026-12-06', slot: 4 }, { webhook: feishu, notifyOnSuccess: false, sender }), true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].payload.msg_type, 'text');
+    assert.match(sent[0].payload.content.text, /reauthorization_required/);
+
+    const barkPayload = buildPayload(new URL('https://api.day.app/key'), 'title', 'body', {});
+    assert.equal(barkPayload.group, 'fxxkmiaoying');
 });

@@ -1,4 +1,4 @@
-"""Submit one photo/location entry to a private, self-owned Miaoying test activity."""
+"""Submit a single photo/location entry to a Miaoying activity."""
 
 import argparse
 import asyncio
@@ -44,15 +44,11 @@ CAMERA_WATERMARK = "name-photoTime-photoLocation"
 MAX_LOCAL_IMAGE_BYTES = 30 * 1024 * 1024
 ALBUM_EXTENSIONS = {".jpeg", ".jpg", ".png"}
 SCHEDULE_GRACE = timedelta(minutes=1)
-SIMULATION_TITLE_PREFIX = "自用测试·模拟定位"
 
 
 def check_configuration(config, account, activity_id, *, use_file=False):
-    title = config.get("title")
-    if config.get("_id") != activity_id or config.get("createdBy") != account:
-        raise WorkflowError("activity_owner_unverified")
-    if not isinstance(title, str) or not title.startswith("自用测试"):
-        raise WorkflowError("test_activity_title_required")
+    if config.get("_id") != activity_id:
+        raise WorkflowError("activity_mismatch")
     if config.get("needLocation") is True or config.get("locations"):
         raise WorkflowError("geofence_unsupported")
     if config.get("locations") != []:
@@ -102,10 +98,6 @@ def check_configuration(config, account, activity_id, *, use_file=False):
 def render_test_photo(jpeg, location, photo_at, selected):
     with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
         frame = ImageOps.exif_transpose(image).convert("RGB")
-    luma = frame.convert("L")
-    histogram = luma.histogram()
-    if ImageStat.Stat(luma).mean[0] > 12 or sum(histogram[26:]) / sum(histogram) > 0.001:
-        raise CaptureRejected("自建测试的镜头需要盖住。此次画面未通过暗帧检查。")
 
     point = selected or location
     longitude, latitude = wgs84_to_gcj02(point.longitude, point.latitude)
@@ -264,10 +256,10 @@ def run(api, account, activity_id, *, submit, retry_before_signup=False, photo_f
     with session_lock(directory):
         previous = load_attempt(directory)
         config = api.activity()
-        if config.get("_id") != activity_id or config.get("createdBy") != account:
-            raise WorkflowError("activity_owner_unverified")
+        if config.get("_id") != activity_id:
+            raise WorkflowError("activity_mismatch")
         if expected_title is not None and config.get("title") != expected_title:
-            raise WorkflowError("test_activity_title_changed")
+            raise WorkflowError("activity_title_changed")
         if previous:
             if previous.get("account") != account:
                 raise WorkflowError("attempt_account_mismatch")
@@ -284,8 +276,6 @@ def run(api, account, activity_id, *, submit, retry_before_signup=False, photo_f
         simulated = simulated_point is not None
         if simulated and selected is not None:
             raise WorkflowError("location_modes_conflict")
-        if simulated and not str(config.get("title", "")).startswith(SIMULATION_TITLE_PREFIX):
-            raise WorkflowError("simulation_test_activity_required")
         if simulated and photo_file is None and photo_directory is None:
             photo_file = Path(__file__).with_name("黑屏测试图.png")
         use_album = photo_file is not None or photo_directory is not None
@@ -410,26 +400,26 @@ def run_with_session(activity_id, *, scheduled_at=None, **options):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="核对或提交本人自建的秒应水印拍照定位测试活动。")
-    parser.add_argument("activity_id", help="本人自建测试活动的 24 位 ID。")
-    parser.add_argument("--submit", action="store_true", help="采集当次照片和位置并发出一次提交。")
+    parser = argparse.ArgumentParser(description="检查或提交秒应拍照定位活动。")
+    parser.add_argument("activity_id", help="活动 24 位 ID。")
+    parser.add_argument("--submit", action="store_true", help="采集照片和定位并提交一次。")
     photo_source = parser.add_mutually_exclusive_group()
     photo_source.add_argument("--photo-file", type=Path, metavar="PATH",
-                              help="仅用于允许相册的自建测试活动，读取指定的 JPEG 或 PNG。")
+                              help="读取指定的 JPEG 或 PNG 图片。")
     photo_source.add_argument("--photo-directory", type=Path, metavar="PATH",
-                              help="仅用于允许相册的自建测试活动，从指定图库按本机日期轮换图片。")
+                              help="从图库目录按日期轮换图片。")
     location_source = parser.add_mutually_exclusive_group()
     location_source.add_argument("--selected-point", type=float, nargs=2, metavar=("LAT", "LON"),
-                                 help="选取距 Windows 实测位置 150 米内的 WGS84 点。")
+                                 help="选取距 Windows 实测位置 150 米内的 WGS84 坐标。")
     location_source.add_argument("--simulate-location", type=float, nargs=2, metavar=("LAT", "LON"),
-                                 help="仅在允许相册的自建测试活动使用标记为模拟的 WGS84 坐标。")
+                                 help="使用指定的 WGS84 坐标。")
     parser.add_argument("--at", type=parse_scheduled_time, metavar="ISO-TIME",
-                        help="指定带时区的本次执行时间。保持电脑在线且当前用户已登录。")
+                        help="指定带时区的定时执行时间。")
     parser.add_argument("--retry-before-signup", action="store_true",
-                        help="先前在上传或媒体登记阶段中断时，用当次采集重试。")
+                        help="在上传或媒体登记阶段中断后重试。")
     args = parser.parse_args()
     if not valid_activity_id(args.activity_id):
-        parser.error("请输入自建活动的 24 位标识。")
+        parser.error("请输入有效的 24 位活动 ID。")
     if args.retry_before_signup and not args.submit:
         parser.error("--retry-before-signup 需要与 --submit 一起使用。")
     if args.at is not None and not args.submit:

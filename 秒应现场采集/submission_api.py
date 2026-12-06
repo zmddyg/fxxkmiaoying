@@ -1,4 +1,4 @@
-"""HTTP transport for the owned photo-and-location test activity."""
+"""HTTP transport for Miaoying GraphQL and Aliyun OSS photo uploads."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import requests
 from miaoying_session import NATIVE, authentication_rejected
 
 
-DISPLAY_NAME = "自用测试"
-LOCATION_LABEL = "Windows 实时定位（自用测试）"
-SIMULATED_LOCATION_LABEL = "模拟定位（自用测试）"
+DISPLAY_NAME = "签到用户"
+LOCATION_LABEL = "实时定位"
+SIMULATED_LOCATION_LABEL = "定位点"
 
 _SIGNER = "https://miaoying.hui51.cn/api/file/getOssSign"
 _STORAGE_HOST = "hui51.oss-cn-beijing.aliyuncs.com"
@@ -286,7 +286,7 @@ class SubmissionAPI:
         if simulated:
             location_name = SIMULATED_LOCATION_LABEL
         elif selected:
-            location_name = "Windows 实时定位附近手选点（自用测试）"
+            location_name = "手选定位点"
         data, http = self._gql(
             "createBaomingByInput", "submit", _SUBMIT_MUTATION,
             {"input": {
